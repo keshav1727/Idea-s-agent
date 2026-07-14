@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import threading
 import traceback
 import webbrowser
@@ -26,129 +27,6 @@ OUTPUT = ROOT / "output"
 pipeline_state = {"running": False, "error": None}
 
 
-def _scrape_and_analyze():
-    """Shared: scrape all sources, filter, analyze patterns, save to disk."""
-    from src.collectors import YouTubeCollector, RedditCollector, NewsCollector, TwitterCollector
-    from src.analysis.patterns import analyze
-    from src.schema import ContentItem
-
-    collectors = {
-        "youtube": YouTubeCollector,
-        "reddit": RedditCollector,
-        "news": NewsCollector,
-        "twitter": TwitterCollector,
-    }
-
-    all_items: list[ContentItem] = []
-    source_status: dict[str, str] = {}
-    for name, cls in collectors.items():
-        items = cls().collect()
-        if items:
-            all_items.extend(items)
-            source_status[name] = f"{len(items)} items"
-        else:
-            source_status[name] = "unavailable"
-
-    OUTPUT.mkdir(exist_ok=True)
-    collected = sorted([i.to_dict() for i in all_items], key=lambda x: x["engagement_score"], reverse=True)
-    _write_json(OUTPUT / "collected.json", collected)
-    _write_json(OUTPUT / "source_status.json", source_status)
-
-    patterns = analyze(all_items)
-    _write_json(OUTPUT / "patterns.json", patterns.to_dict())
-
-    return patterns, all_items
-
-
-def run_pipeline() -> None:
-    """Full pipeline: scrape → analyze → generate ideas with LLM."""
-    from src.generator.content_ideas import generate_ideas
-    from src.output.renderer import render_report
-
-    print("\n[Pipeline] Scraping + analyzing...")
-    patterns, items = _scrape_and_analyze()
-    print(f"[Pipeline] {len(items)} items, {len(patterns.trending_narratives)} narratives\n")
-
-    print("[Pipeline] Generating ideas with LLM...")
-    ideas = generate_ideas(patterns)
-
-    print("[Pipeline] Saving report...")
-    render_report(patterns, ideas, str(ROOT / "report.md"))
-    print(f"[Pipeline] Done.\n")
-
-
-def refresh_data() -> None:
-    """Scrape + analyze only — no LLM call."""
-    print("\n[Refresh] Scraping fresh data...")
-    patterns, items = _scrape_and_analyze()
-    print(f"[Refresh] Done — {len(items)} items, {len(patterns.trending_narratives)} narratives\n")
-
-
-def regenerate_section(section_key: str) -> None:
-    """Regenerate one section of ideas using existing patterns."""
-    from src.analysis.patterns import PatternReport
-    from src.generator.content_ideas import (
-        get_llm_client, _build_context, _call_with_retry,
-        REEL_PROMPT, VIDEO_PROMPT, THREAD_PROMPT, HOOKS_PROMPT, SYSTEM_PROMPT,
-    )
-
-    patterns_path = OUTPUT / "patterns.json"
-    ideas_path = OUTPUT / "ideas.json"
-    if not patterns_path.exists():
-        raise RuntimeError("No patterns data. Run full pipeline first.")
-
-    with open(patterns_path) as f:
-        patterns = PatternReport(**json.load(f))
-
-    client, backend = get_llm_client()
-    print(f"[Regenerate] {section_key} using {backend}")
-
-    prompts = {
-        "instagram_reels": (REEL_PROMPT, list),
-        "youtube_videos": (VIDEO_PROMPT, list),
-        "twitter_threads": (THREAD_PROMPT, list),
-        "hooks_and_trends": (HOOKS_PROMPT, dict),
-    }
-    template, expected = prompts[section_key]
-    result = _call_with_retry(client, template.format(context=_build_context(patterns)), expected)
-
-    if result is None:
-        raise RuntimeError(f"LLM failed to generate {section_key}")
-
-    ideas = json.loads(ideas_path.read_text()) if ideas_path.exists() else {}
-
-    if section_key == "hooks_and_trends":
-        ideas["viral_hooks"] = result.get("viral_hooks", [])
-        ideas["trending_web3_topics"] = result.get("trending_web3_topics", [])
-    else:
-        ideas[section_key] = result
-
-    _write_json(ideas_path, ideas)
-    print(f"[Regenerate] {section_key}: done")
-
-
-def regenerate_scripts() -> None:
-    """Regenerate scripts for existing ideas."""
-    from src.generator.content_ideas import get_llm_client, generate_scripts
-
-    ideas_path = OUTPUT / "ideas.json"
-    if not ideas_path.exists():
-        raise RuntimeError("No ideas found. Generate ideas first.")
-
-    ideas = json.loads(ideas_path.read_text())
-    client, backend = get_llm_client()
-    print(f"[Scripts] Generating using {backend}")
-
-    scripts = generate_scripts(client, ideas)
-    if scripts:
-        ideas["reel_scripts"] = scripts.get("reel_scripts", [])
-        ideas["video_scripts"] = scripts.get("video_scripts", [])
-        _write_json(ideas_path, ideas)
-        print("[Scripts] Done")
-    else:
-        raise RuntimeError("LLM failed to generate scripts")
-
-
 def _write_json(path: Path, data) -> None:
     with open(path, "w") as f:
         json.dump(data, f, indent=2, default=str)
@@ -158,34 +36,150 @@ def _write_json(path: Path, data) -> None:
 
 class DashboardHandler(SimpleHTTPRequestHandler):
     def do_GET(self) -> None:
-        if self.path == "/api/ideas":
-            self._serve_file(OUTPUT / "ideas.json", "application/json")
-        elif self.path == "/api/patterns":
-            self._serve_file(OUTPUT / "patterns.json", "application/json")
-        elif self.path == "/api/collected":
-            self._serve_file(OUTPUT / "collected.json", "application/json")
-        elif self.path == "/api/source-status":
-            self._serve_file(OUTPUT / "source_status.json", "application/json")
+        if self.path == "/api/fetched-tweets":
+            self._serve_file(OUTPUT / "fetched_tweets.json", "application/json")
+        elif self.path == "/api/business-tweets":
+            self._serve_file(OUTPUT / "business_tweets.json", "application/json")
+        elif self.path == "/api/fetched-videos":
+            self._serve_file(OUTPUT / "fetched_videos.json", "application/json")
+        elif self.path == "/api/business-videos":
+            self._serve_file(OUTPUT / "business_videos.json", "application/json")
         elif self.path == "/api/status":
             self._send_json({"running": pipeline_state["running"], "error": pipeline_state["error"]})
         else:
             self._serve_frontend()
 
     def do_POST(self) -> None:
-        routes = {
-            "/api/generate": run_pipeline,
-            "/api/generate/reels": lambda: regenerate_section("instagram_reels"),
-            "/api/generate/videos": lambda: regenerate_section("youtube_videos"),
-            "/api/generate/threads": lambda: regenerate_section("twitter_threads"),
-            "/api/generate/hooks": lambda: regenerate_section("hooks_and_trends"),
-            "/api/generate/scripts": regenerate_scripts,
-            "/api/refresh": refresh_data,
-        }
-        fn = routes.get(self.path)
-        if fn:
-            self._run_in_background(fn)
+        if self.path == "/api/fetch-tweets":
+            self._handle_fetch_tweets()
+        elif self.path == "/api/generate/business-tweets":
+            self._handle_business_tweets()
+        elif self.path == "/api/fetch-videos":
+            self._handle_fetch_videos()
+        elif self.path == "/api/generate/business-videos":
+            self._handle_business_videos()
         else:
             self.send_error(404)
+
+    def _read_json_body(self) -> dict | None:
+        try:
+            length = int(self.headers.get("Content-Length", 0) or 0)
+            body = self.rfile.read(length) if length else b"{}"
+            return json.loads(body or b"{}")
+        except (ValueError, json.JSONDecodeError):
+            self._send_json({"error": "Invalid JSON body"}, 400)
+            return None
+
+    @staticmethod
+    def _parse_list(value) -> list[str]:
+        if isinstance(value, str):
+            value = re.split(r"[\s,]+", value)
+        return [v.strip() for v in (value or []) if v and v.strip()]
+
+    def _handle_fetch_tweets(self) -> None:
+        """Read {handles} from the body and fetch their real tweets (no generation)."""
+        data = self._read_json_body()
+        if data is None:
+            return
+        handles = self._parse_list(data.get("handles"))
+        if not handles:
+            self._send_json({"error": "at least one handle is required"}, 400)
+            return
+
+        def _job() -> None:
+            from src.collectors.twitter import fetch_tweets_for_handles
+            tweets = fetch_tweets_for_handles(handles)
+            tweets.sort(key=lambda t: t.get("likes", 0), reverse=True)
+            breakdown: dict[str, int] = {}
+            for t in tweets:
+                breakdown[t["handle"]] = breakdown.get(t["handle"], 0) + 1
+            result = {
+                "handles": handles,
+                "count": len(tweets),
+                "source_breakdown": breakdown,
+                "tweets": tweets,
+            }
+            _write_json(OUTPUT / "fetched_tweets.json", result)
+
+        self._run_in_background(_job)
+
+    def _handle_business_tweets(self) -> None:
+        """Generate tweets for the user's business from the already-fetched tweets."""
+        data = self._read_json_body()
+        if data is None:
+            return
+        brief = (data.get("business_brief") or "").strip()
+        if not brief:
+            self._send_json({"error": "business description is required"}, 400)
+            return
+
+        fetched_path = OUTPUT / "fetched_tweets.json"
+        if not fetched_path.exists():
+            self._send_json({"error": "fetch tweets first, then generate"}, 400)
+            return
+        tweets = json.loads(fetched_path.read_text()).get("tweets", [])
+        if not tweets:
+            self._send_json({"error": "no fetched tweets to learn from — fetch tweets first"}, 400)
+            return
+
+        def _job() -> None:
+            from src.generator.tweet_writer import generate_business_tweets
+            result = generate_business_tweets(brief, tweets)
+            _write_json(OUTPUT / "business_tweets.json", result)
+
+        self._run_in_background(_job)
+
+    def _handle_fetch_videos(self) -> None:
+        """Read {channels} and fetch + transcribe their last-24h videos (no generation)."""
+        data = self._read_json_body()
+        if data is None:
+            return
+        channels = self._parse_list(data.get("channels"))
+        if not channels:
+            self._send_json({"error": "at least one channel is required"}, 400)
+            return
+
+        def _job() -> None:
+            from src.generator.video_gen import fetch_and_transcribe_videos
+            videos = fetch_and_transcribe_videos(channels)
+            breakdown: dict[str, int] = {}
+            for v in videos:
+                breakdown[v["channel"]] = breakdown.get(v["channel"], 0) + 1
+            result = {
+                "channels": channels,
+                "count": len(videos),
+                "source_breakdown": breakdown,
+                "videos": videos,
+            }
+            _write_json(OUTPUT / "fetched_videos.json", result)
+
+        self._run_in_background(_job)
+
+    def _handle_business_videos(self) -> None:
+        """Generate video ideas for the user's business from the already-fetched videos."""
+        data = self._read_json_body()
+        if data is None:
+            return
+        brief = (data.get("business_brief") or "").strip()
+        if not brief:
+            self._send_json({"error": "business description is required"}, 400)
+            return
+
+        fetched_path = OUTPUT / "fetched_videos.json"
+        if not fetched_path.exists():
+            self._send_json({"error": "fetch videos first, then generate"}, 400)
+            return
+        videos = json.loads(fetched_path.read_text()).get("videos", [])
+        if not videos:
+            self._send_json({"error": "no fetched videos to learn from — fetch videos first"}, 400)
+            return
+
+        def _job() -> None:
+            from src.generator.video_gen import generate_business_videos
+            result = generate_business_videos(brief, videos)
+            _write_json(OUTPUT / "business_videos.json", result)
+
+        self._run_in_background(_job)
 
     def _run_in_background(self, fn) -> None:
         if pipeline_state["running"]:

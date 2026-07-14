@@ -1,176 +1,119 @@
-"""Twitter/X collector — fetches tweets from top crypto accounts via API v2.
+"""Twitter/X handle fetch via Scweet.
 
-Pulls recent tweets from a curated list of the most influential crypto accounts
-on X, then falls back to search if user timelines aren't available.
-Requires a Twitter API Basic plan ($100/mo) bearer token.
+Uses Scweet (v5) with a logged-in session `auth_token` copied from your
+browser cookies. No paid Twitter API plan required. A residential/rotating
+proxy is strongly recommended to avoid IP bans.
+
+Setup:
+    1. Log into x.com in your browser.
+    2. Open DevTools → Application → Cookies → https://x.com
+    3. Copy the value of the `auth_token` cookie.
+    4. Put it in .env as TWITTER_AUTH_TOKEN=...
+       (optionally TWITTER_PROXY=http://user:pass@host:port)
 """
 
 from __future__ import annotations
 
 import os
-import re
-import time
 from datetime import datetime, timedelta, timezone
 
-import requests
 
-from src.schema import ContentItem, normalize_engagement
-from src.collectors.base import BaseCollector
+def _make_scweet(auth_token: str):
+    from Scweet import Scweet
+    from Scweet.config import ScweetConfig
 
-CRYPTO_ACCOUNTS = [
-    # ── Builders & founders (technical depth, protocol-level insight) ──
-    "VitalikButerin",   # Ethereum co-founder — scaling, ZK proofs, AI x crypto
-    "cz_binance",       # Binance founder — exchange trends, regulation
-    "saylor",           # Michael Saylor — Bitcoin thesis, institutional adoption
-    "aeyakovenko",      # Anatoly Yakovenko — Solana co-founder
-    "StaniKulechov",    # Stani Kulechov — Aave founder, DeFi pioneer
-    "cburniske",        # Chris Burniske — Placeholder VC, crypto valuations
-    "ErikVoorhees",     # Erik Voorhees — ShapeShift founder, privacy & regulation
-
-    # ── Researchers & deep analysts (data-driven, not hype) ──
-    "CryptoHayes",      # Arthur Hayes — BitMEX co-founder, macro + trading mechanics
-    "APompliano",       # Anthony Pompliano — accessible investor commentary
-    "nic__carter",      # Nic Carter — Castle Island VC, on-chain analytics, mining
-    "DefiIgnas",        # Ignas — DeFi research, yield strategies, protocol analysis
-    "Route2FI",         # Route2FI — DeFi strategies, yield farming deep dives
-    "MustStopMurad",    # Murad Mahmudov — memecoin supercycle thesis
-
-    # ── Educators & long-form thinkers (quality content, not price pumps) ──
-    "CryptoMichNL",     # Michaël van de Poppe — technical analysis, altcoin picks
-    "Ashcryptoreal",    # Ash Crypto — forecasts, whale movements, macro trends
-    "blknoiz06",        # Ansem — early Solana calls, AI agent thesis
-    "coabordie",        # Cobie — market psychology, crypto commentary
-    "lightcrypto",      # Light — trading psychology, market structure
-    "inversebrah",      # Inversebrah — contrarian macro takes, DeFi commentary
-    "RaoulGMI",         # Raoul Pal — macro economics x crypto thesis
-
-    # ── On-chain & data accounts (whale tracking, fund flows) ──
-    "lookonchain",      # Lookonchain — whale wallet tracking, on-chain data
-    "EmberCN",          # EmberCN — on-chain fund flow analysis
-]
+    proxy = os.getenv("TWITTER_PROXY", "").strip() or None
+    # Scweet's defaults (30 requests/day) exhaust after a few fetches and then
+    # refuse to scrape (AccountPoolExhausted), silently falling back to no data.
+    # Raise the daily caps so real handle data actually gets fetched.
+    config = ScweetConfig(
+        daily_requests_limit=int(os.getenv("SCWEET_DAILY_REQUESTS", "1000")),
+        daily_tweets_limit=int(os.getenv("SCWEET_DAILY_TWEETS", "50000")),
+    )
+    return Scweet(auth_token=auth_token, proxy=proxy, config=config)
 
 
-class TwitterCollector(BaseCollector):
-    platform = "twitter"
+def fetch_tweets_for_handles(
+    handles: list[str],
+    limit_per_handle: int = 30,
+    within_hours: int = 24,
+) -> list[dict]:
+    """Fetch tweets from specific accounts posted in the last `within_hours` (default 24h).
 
-    def fetch_live(self) -> list[ContentItem]:
-        bearer = os.getenv("TWITTER_BEARER_TOKEN", "").strip()
-        if not bearer:
-            raise ValueError("TWITTER_BEARER_TOKEN not set in .env")
+    No topic filtering — the caller supplies arbitrary handles for any industry.
+    Scweet's `since` is date-granular, so we query a small window and then apply
+    a strict cutoff on each tweet's timestamp. Returns dicts:
+    {handle, text, likes, retweets, replies, url, timestamp}.
+    """
+    auth_token = os.getenv("TWITTER_AUTH_TOKEN", "").strip()
+    if not auth_token:
+        raise ValueError("TWITTER_AUTH_TOKEN not set in .env")
 
-        headers = {"Authorization": f"Bearer {bearer}"}
-        items: list[ContentItem] = []
+    try:
+        from Scweet import Scweet  # noqa: F401
+    except ImportError as e:
+        raise ValueError(f"Scweet not installed — run: pip install Scweet ({e})")
 
-        # Step 1: Resolve usernames to IDs
-        user_ids = self._resolve_users(headers)
-        if not user_ids:
-            raise ValueError("Twitter API — could not resolve any user accounts. Check your bearer token and API plan.")
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=within_hours)
+    # Query a day extra so tweets near the 24h boundary aren't cut by the
+    # date-only `since`; the exact cutoff is enforced in Python below.
+    since = (cutoff - timedelta(days=1)).strftime("%Y-%m-%d")
+    scweet = _make_scweet(auth_token)
 
-        # Step 2: Fetch recent tweets from each account
-        for username, user_id in user_ids.items():
-            tweets = self._fetch_user_tweets(headers, user_id, username)
-            items.extend(tweets)
-            time.sleep(1)
-
-        if not items:
-            raise ValueError("No tweets fetched from any account")
-
-        # Deduplicate
-        seen: set[str] = set()
-        unique: list[ContentItem] = []
-        for item in items:
-            if item.url not in seen:
-                seen.add(item.url)
-                unique.append(item)
-        return unique
-
-    def _resolve_users(self, headers: dict) -> dict[str, str]:
-        """Batch lookup usernames → user IDs."""
-        user_ids: dict[str, str] = {}
-
-        # API allows up to 100 usernames per request
-        usernames = ",".join(CRYPTO_ACCOUNTS)
+    out: list[dict] = []
+    for raw_handle in handles:
+        handle = raw_handle.lstrip("@").strip()
+        if not handle:
+            continue
         try:
-            resp = requests.get(
-                "https://api.twitter.com/2/users/by",
-                headers=headers,
-                params={"usernames": usernames, "user.fields": "public_metrics"},
-                timeout=15,
+            tweets = scweet.search(
+                "",
+                from_users=[handle],
+                since=since,
+                limit=limit_per_handle,
             )
-            if resp.status_code in (401, 403):
-                raise ValueError(f"Twitter API {resp.status_code} — upgrade to Basic plan ($100/mo) for user timeline access")
-            if resp.status_code == 429:
-                raise ValueError("Twitter API rate limited")
-            if resp.status_code != 200:
-                raise ValueError(f"Twitter API error {resp.status_code}")
+        except Exception as e:
+            print(f"    [twitter] handle @{handle} failed: {e}")
+            continue
 
-            for user in resp.json().get("data", []):
-                user_ids[user["username"]] = user["id"]
-            print(f"    [twitter] Resolved {len(user_ids)} accounts")
+        kept = 0
+        for tw in tweets:
+            text = (tw.get("text") or "").strip()
+            if not text:
+                continue
+            ts = tw.get("timestamp", "") or ""
+            dt = _parse_ts(ts)
+            if dt is None or dt < cutoff:
+                continue  # older than the 24h window
+            user = tw.get("user") or {}
+            username = (user.get("screen_name") or handle).strip()
+            out.append({
+                "handle": username,
+                "text": text,
+                "likes": int(tw.get("likes", 0) or 0),
+                "retweets": int(tw.get("retweets", 0) or 0),
+                "replies": int(tw.get("comments", 0) or 0),
+                "url": tw.get("tweet_url") or "",
+                "timestamp": ts,
+            })
+            kept += 1
+        print(f"    [twitter] @{handle}: {kept} tweet(s) in last {within_hours}h")
 
-        except requests.RequestException as e:
-            raise ValueError(f"Twitter API request failed: {e}")
-
-        return user_ids
-
-    def _fetch_user_tweets(self, headers: dict, user_id: str, username: str) -> list[ContentItem]:
-        """Fetch recent non-reply, non-retweet tweets from one account."""
-        items: list[ContentItem] = []
-        try:
-            resp = requests.get(
-                f"https://api.twitter.com/2/users/{user_id}/tweets",
-                headers=headers,
-                params={
-                    "max_results": 10,
-                    "tweet.fields": "public_metrics,created_at",
-                    "exclude": "retweets,replies",
-                },
-                timeout=15,
-            )
-            if resp.status_code == 429:
-                print(f"    [twitter] Rate limited on @{username}, skipping")
-                return []
-            if resp.status_code != 200:
-                return []
-
-            for tweet in resp.json().get("data", []):
-                pm = tweet.get("public_metrics", {})
-                tweet_id = tweet.get("id", "")
-                text = tweet.get("text", "")
-
-                metrics = {
-                    "likes": pm.get("like_count", 0),
-                    "retweets": pm.get("retweet_count", 0),
-                    "replies": pm.get("reply_count", 0),
-                    "views": pm.get("impression_count", 0),
-                }
-
-                items.append(ContentItem(
-                    platform="twitter",
-                    title=f"@{username}: {text[:180]}",
-                    url=f"https://x.com/{username}/status/{tweet_id}",
-                    engagement_raw=metrics,
-                    engagement_score=normalize_engagement("twitter", metrics),
-                    published_at=tweet.get("created_at", ""),
-                    source_keywords=_extract_keywords(text),
-                    description=text,
-                ))
-
-        except requests.RequestException:
-            pass
-
-        return items
-
-    def _parse_sample(self, raw: list[dict]) -> list[ContentItem]:
-        return []
+    return out
 
 
-def _extract_keywords(text: str) -> list[str]:
-    crypto_terms = {
-        "bitcoin", "btc", "ethereum", "eth", "solana", "sol", "defi",
-        "nft", "altcoin", "memecoin", "web3", "crypto", "blockchain",
-        "etf", "regulation", "india", "layer 2", "l2", "stablecoin",
-        "airdrop", "yield", "trading",
-    }
-    words = set(re.findall(r"[a-z0-9]+", text.lower()))
-    return sorted(words & crypto_terms)
+def _parse_ts(ts: str):
+    """Parse a tweet timestamp (ISO-8601 or Twitter RFC-2822) to a UTC datetime."""
+    if not ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except (ValueError, TypeError):
+        pass
+    try:
+        from email.utils import parsedate_to_datetime
+        dt = parsedate_to_datetime(ts)
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except (ValueError, TypeError):
+        return None

@@ -1,45 +1,62 @@
 const BASE = '';
 
-export async function fetchIdeas() {
-  const r = await fetch(`${BASE}/api/ideas`);
-  return r.ok ? r.json() : {};
-}
-
-export async function fetchPatterns() {
-  const r = await fetch(`${BASE}/api/patterns`);
-  return r.ok ? r.json() : {};
-}
-
-export async function fetchCollected() {
-  const r = await fetch(`${BASE}/api/collected`);
-  return r.ok ? r.json() : [];
-}
-
-export async function fetchSourceStatus() {
-  const r = await fetch(`${BASE}/api/source-status`);
-  return r.ok ? r.json() : {};
-}
-
 export async function fetchStatus() {
   const r = await fetch(`${BASE}/api/status`);
   return r.json();
 }
 
-export async function postGenerate(section) {
-  const url = section ? `${BASE}/api/generate/${section}` : `${BASE}/api/generate`;
-  const r = await fetch(url, { method: 'POST' });
+export async function fetchFetchedTweets() {
+  const r = await fetch(`${BASE}/api/fetched-tweets`);
+  return r.ok ? r.json() : null;
+}
+
+export async function postFetchTweets(handles) {
+  const r = await fetch(`${BASE}/api/fetch-tweets`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ handles }),
+  });
   return r.json();
 }
 
-export async function postRefresh() {
-  const r = await fetch(`${BASE}/api/refresh`, { method: 'POST' });
+export async function fetchBusinessTweets() {
+  const r = await fetch(`${BASE}/api/business-tweets`);
+  return r.ok ? r.json() : null;
+}
+
+export async function postBusinessTweets(businessBrief) {
+  const r = await fetch(`${BASE}/api/generate/business-tweets`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ business_brief: businessBrief }),
+  });
   return r.json();
 }
 
-export function fmtNum(n) {
-  if (n == null) return '—';
-  n = Number(n);
-  if (n >= 1e6) return (n / 1e6).toFixed(1) + 'M';
-  if (n >= 1e3) return (n / 1e3).toFixed(1) + 'K';
-  return String(n);
+export async function fetchFetchedVideos() {
+  const r = await fetch(`${BASE}/api/fetched-videos`);
+  return r.ok ? r.json() : null;
+}
+
+export async function postFetchVideos(channels) {
+  const r = await fetch(`${BASE}/api/fetch-videos`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ channels }),
+  });
+  return r.json();
+}
+
+export async function fetchBusinessVideos() {
+  const r = await fetch(`${BASE}/api/business-videos`);
+  return r.ok ? r.json() : null;
+}
+
+export async function postBusinessVideos(businessBrief) {
+  const r = await fetch(`${BASE}/api/generate/business-videos`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ business_brief: businessBrief }),
+  });
+  return r.json();
 }

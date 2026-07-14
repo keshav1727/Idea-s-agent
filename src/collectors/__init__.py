@@ -1,6 +1,4 @@
-from src.collectors.youtube import YouTubeCollector
-from src.collectors.reddit import RedditCollector
-from src.collectors.news import NewsCollector
-from src.collectors.twitter import TwitterCollector
+from src.collectors.twitter import fetch_tweets_for_handles
+from src.collectors.youtube import fetch_channel_videos
 
-__all__ = ["YouTubeCollector", "RedditCollector", "NewsCollector", "TwitterCollector"]
+__all__ = ["fetch_tweets_for_handles", "fetch_channel_videos"]
